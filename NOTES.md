@@ -1,7 +1,7 @@
-# Notes — environment setup and what went wrong
+# Environment setup notes
 
-Kept these while setting this up on a Windows laptop (RTX 4050, 6GB VRAM) in
-case the same issues show up again, or on a different machine.
+Setup log for a Windows laptop with an RTX 4050 (6GB VRAM), kept for reference
+in case the same issues recur or this gets set up on another machine.
 
 ## GPU / CUDA
 
@@ -84,80 +84,75 @@ something version-controlled in this repo — if you hit the same error on a
 fresh install, the fix is to add `default=None` to those same four `field(...)`
 calls.
 
-## The normalization bug
+## Normalization bug
 
-See the "Honest scope notes" / normalization section in `README.md` — this
-was the actual time sink, not the environment setup. Two different pretrained
-checkpoints (Diffusion Policy and ACT) both hit the identical missing-submodule
-warning, on two different LeRobot versions (0.6.0 and 0.5.1), which is what
-convinced me it's a library-wide API change rather than something fixable by
-picking a different checkpoint or pinning a slightly older LeRobot release.
+Full detail in the "Engineering notes" section of `README.md` — this was the
+main time sink, not the environment setup. Reproduced on two different
+pretrained checkpoints (Diffusion Policy and ACT) and two LeRobot versions
+(0.6.0 and 0.5.1) with the identical missing-submodule warning, confirming a
+library-wide API change rather than a checkpoint-specific issue.
 
-## What was added after the first pass
+## Inference correctness follow-ups
 
-The first working version only had single-frame inference and one cherry-picked
-successful rollout GIF. Two follow-ups closed the honesty gaps in that:
+The first working version used single-frame inference and a single
+cherry-picked successful rollout GIF as the only evidence of correctness.
+Two follow-ups strengthened the evidence:
 
 - `run_inference.py` now pulls the real 2-frame history via `delta_timestamps`
-  and feeds both frames through `select_action()` in order, instead of one
-  frame with no history — the predicted action moved from "close-ish" to
-  within ~16px of the dataset ground truth.
-- `eval_success_rate.py` reports success rate over 10 seeds (5/10, 50%)
-  instead of only showing the one seed that happened to succeed. The GIF is
-  still useful for illustrating what a successful episode looks like, but the
-  50% figure is the actual result.
+  and feeds both frames through `select_action()` in order, instead of a
+  single frame with no history — the predicted action moved from a rough
+  match to within ~16px of the dataset ground truth.
+- `eval_success_rate.py` reports success rate over 10 seeds (5/10) instead of
+  a single rollout. The GIF remains useful for illustrating a successful
+  episode; the success-rate figure is the result that should be quoted.
 
-## LoRA fine-tuning — two attempts, one real bug found and fixed
+## LoRA fine-tuning — two runs, one bug found and fixed
 
-First attempt: 20 episodes, 200 steps, `shuffle=False` (forced by a memory leak —
-see below). Loss curve was flat/noisy: avg first-10 0.0186, avg last-10 0.0327
-(worse than it started). Re-evaluated on the same 10 seeds as the baseline: no
-result trusted from this attempt, since a non-decreasing loss isn't a
-meaningfully fine-tuned model — moved straight to fixing the root cause instead
-of reporting this run's eval number.
+Run 1: 20 episodes, 200 steps, `shuffle=False` (forced by a memory leak — see
+below). Loss curve was flat/noisy: avg first-10 0.0186, avg last-10 0.0327
+(worse than the start). A non-decreasing loss doesn't indicate a meaningfully
+fine-tuned model, so this run's eval number wasn't reported as a result —
+the root cause was fixed instead.
 
 The bug: `shuffle=True` against a raw `LeRobotDataset` using the `pyav` video
-backend caused resident memory to climb past 100GB during training and keep
-climbing, with GPU utilization dropping toward 0% (CPU-bound on repeated video
-re-seeking, not doing useful training work). Root cause: PyAV has no frame
-cache, so every randomly-ordered sample request re-seeks into a video file
-from scratch; something in that repeated pattern accumulates decoder
-resources rather than releasing them. Killed the process rather than let it
-keep growing.
+backend caused resident memory to climb past 100GB during training, with GPU
+utilization dropping toward 0% (CPU-bound on repeated video re-seeking, not
+training compute). Root cause: PyAV has no frame cache, so every
+randomly-ordered sample request re-seeks into a video file from scratch;
+something in that repeated pattern accumulates decoder resources rather than
+releasing them. The process was killed rather than left to keep growing.
 
-Second attempt, the real fix: added `InMemoryPushTDataset` to
-`finetune_lora.py` — decodes every needed frame into RAM once, up front
-(7,425 frames for a 60-episode run, ~2GB), then lets the `DataLoader` shuffle
-freely from already-decoded tensors with no further video decoding during
-training. 60 episodes, 300 steps. Loss curve: avg first-10 0.0189, avg
-last-10 0.0138 — a genuine, sustained downward trend, unlike attempt 1.
+Run 2, the fix: `InMemoryPushTDataset` in `finetune_lora.py` decodes every
+needed frame into RAM once, up front (7,425 frames for a 60-episode run,
+~2GB), then lets the `DataLoader` shuffle freely from already-decoded tensors
+with no further video decoding during training. 60 episodes, 300 steps. Loss
+curve: avg first-10 0.0189, avg last-10 0.0138 — a sustained downward trend,
+unlike run 1.
 
-Re-evaluated the attempt-2 adapter on the same 10 seeds as the baseline:
-5/10 (50%) — identical aggregate rate to the un-fine-tuned baseline's 5/10
-(50%), but a different set of seeds succeeded (0, 1, 3, 4, 8 vs. originally
-1, 2, 4, 5, 6 — three flipped fail→success, two flipped success→fail, net
-zero). Expected, and reported honestly rather than reframed as a win: the
+The run 2 adapter evaluated at 5/10 on the same 10 seeds as the baseline —
+an identical aggregate rate, but a different set of seeds succeeded (0, 1, 3,
+4, 8 vs. originally 1, 2, 4, 5, 6 — three flipped fail→success, two flipped
+success→fail, net zero). This is the expected outcome given the data: the
 base checkpoint already saw the full 206-episode PushT training set, so
-fine-tuning further on a 20-60 episode subset of data it's already, in
-effect, seen isn't new information — there's limited headroom to move the
-aggregate success rate regardless of whether the LoRA/training mechanics are
-correct (they are — see the loss curve). The one-time upfront frame-decode
-during `InMemoryPushTDataset.__init__` also turned out to be much slower in
-wall-clock terms than expected (~7-8 minutes for 7,425 frames via PyAV, no
-GPU involved in that phase at all) — worth budgeting for if scaling this up
-further; it's a fixed one-time cost per training run, not per-step.
+fine-tuning on a 20–60 episode subset of that same distribution has limited
+room to move the aggregate rate, independent of whether the LoRA/training
+mechanics are correct (they are — see the loss curve). The one-time upfront
+frame-decode in `InMemoryPushTDataset.__init__` took longer in wall-clock
+terms than expected (~7-8 minutes for 7,425 frames via PyAV, no GPU involved)
+— a fixed one-time cost per training run, not per-step, worth budgeting for
+at larger scale.
 
-## What I'd still do next if extending this
+## Next steps
 
 - Fine-tune specifically on data resembling the baseline's failure seeds
   (2, 5, 6, 7, 9 — see README's per-seed table) rather than a broad
-  in-distribution subset, to more directly test whether *targeted*
-  fine-tuning can close an identified gap, as opposed to fine-tuning on
-  data the model has effectively already seen.
+  in-distribution subset, to test whether targeted fine-tuning can close an
+  identified gap, as opposed to fine-tuning on data the model has
+  effectively already seen.
 - Evaluate over more seeds (30-50, not 10) for a tighter statistical
   estimate — 10 seeds gives a wide margin of error on a percentage, which
   matters when comparing two runs that both land on 50%.
-- Try a second task/checkpoint (LeRobot has ALOHA/transfer-cube ACT checkpoints
-  too) to see whether the pattern here (LoRA mechanics work, aggregate rate
-  doesn't move on in-distribution fine-tuning) holds more generally or is
-  specific to PushT.
+- Try a second task/checkpoint (LeRobot ships ALOHA/transfer-cube ACT
+  checkpoints) to see whether the pattern here — LoRA mechanics work,
+  aggregate rate doesn't move on in-distribution fine-tuning — holds
+  generally or is specific to PushT.
