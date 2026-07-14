@@ -1,6 +1,7 @@
 """
 Loads a pretrained LeRobot Diffusion Policy and runs it on a real observation
-from the PushT dataset to confirm the full observation -> action inference path.
+window from the PushT dataset to confirm the full observation -> action inference
+path, using the same 2-frame history the policy was trained with.
 
 The installed lerobot release dropped the normalize_inputs / unnormalize_outputs
 submodules from the policy classes, but the published checkpoint still ships its
@@ -18,6 +19,7 @@ from lerobot.policies.diffusion.modeling_diffusion import DiffusionPolicy
 
 CHECKPOINT = "lerobot/diffusion_pusht"
 DATASET = "lerobot/pusht"
+FRAME_INDEX = 20  # picked so both frames in the 2-step history exist in the same episode
 
 IMAGE_MEAN = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
 IMAGE_STD = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
@@ -49,29 +51,46 @@ def main():
 
     stats = load_norm_stats()
     policy = DiffusionPolicy.from_pretrained(CHECKPOINT)
+    n_obs_steps = policy.config.n_obs_steps  # 2 for this checkpoint
     policy.to(device)
     policy.eval()
 
-    ds = LeRobotDataset(DATASET, video_backend="pyav")
-    sample = ds[0]
+    # Request the same n_obs_steps history the policy was trained on, at the
+    # dataset's native fps (10), so frame stacking matches training exactly.
+    fps = 10
+    delta = [-(n_obs_steps - 1 - i) / fps for i in range(n_obs_steps)]  # e.g. [-0.1, 0.0]
+    ds = LeRobotDataset(
+        DATASET,
+        video_backend="pyav",
+        delta_timestamps={"observation.image": delta, "observation.state": delta},
+    )
+    sample = ds[FRAME_INDEX]
     print(f"task: {sample['task']}")
-    print(f"observation.state (raw): {sample['observation.state'].tolist()}")
+    print(f"observation.state history (raw): {sample['observation.state'].tolist()}")
 
     image = (sample["observation.image"] - IMAGE_MEAN) / IMAGE_STD
     state = normalize_state(sample["observation.state"], stats)
 
-    batch = {
-        "observation.image": image.unsqueeze(0).to(device),
-        "observation.state": state.unsqueeze(0).to(device),
-    }
-
+    # select_action() keeps its own internal n_obs_steps queue (see rollout.py) and
+    # expects one frame per call, not a pre-stacked batch — so the 2-frame history
+    # pulled above is fed in one frame at a time, oldest first, matching how the
+    # policy is actually driven step-by-step in rollout.py.
+    policy.reset()
     with torch.no_grad():
-        raw_action = policy.select_action(batch)
+        for t in range(n_obs_steps):
+            frame_batch = {
+                "observation.image": image[t].unsqueeze(0).to(device),
+                "observation.state": state[t].unsqueeze(0).to(device),
+            }
+            raw_action = policy.select_action(frame_batch)
 
     action = unnormalize_action(raw_action.squeeze(0).cpu(), stats)
 
+    # ds.hf_dataset holds the un-windowed, single-frame ground truth action for this index.
+    ground_truth = ds.hf_dataset[FRAME_INDEX]["action"].clone().detach()
+
     print(f"predicted action (pixel coords): {action.tolist()}")
-    print(f"ground-truth action (dataset):   {sample['action'].tolist()}")
+    print(f"ground-truth action (dataset):   {ground_truth.tolist()}")
 
 
 if __name__ == "__main__":
