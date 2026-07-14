@@ -1,0 +1,8 @@
+# Install torch first, matching your CUDA driver:
+#   pip install torch==2.10.0 --index-url https://download.pytorch.org/whl/cu126
+#
+# Then the rest:
+lerobot[diffusion,dataset]==0.5.1
+gym-pusht==0.1.6
+pymunk<7
+imageio
